@@ -13,6 +13,8 @@ VIN_PATTERN = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")
 OIDC_BASE_URL = "https://polestarid.eu.polestar.com"
 OIDC_AUTH_URL = f"{OIDC_BASE_URL}/as/authorization.oauth2"
 OIDC_TOKEN_URL = f"{OIDC_BASE_URL}/as/token.oauth2"
+# Polestar ID sends logins through this Keycloak host (since November 2026).
+KEYCLOAK_AUTH_HOST = "auth.polestar.com"
 
 # Web client — used for GraphQL (mystar-v2)
 CLIENT_ID = "l3oopkc_10"
