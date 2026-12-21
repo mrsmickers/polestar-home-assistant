@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import html
 import logging
 import os
 import re
 from collections.abc import Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import grpc
 import requests
@@ -24,6 +25,7 @@ from .const import (
     CHARGING_STATUS_MAP,
     CLIENT_ID,
     DOMAIN,
+    KEYCLOAK_AUTH_HOST,
     OIDC_AUTH_URL,
     OIDC_BASE_URL,
     OIDC_TOKEN_URL,
@@ -232,6 +234,58 @@ def _b64urlencode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
+_MAX_AUTH_REDIRECTS = 10
+_KEYCLOAK_OTP_PAGE_ID = "login-otp-email"
+
+
+def _js_unescape(value: str) -> str:
+    """Decode a URL embedded in a JavaScript/HTML string."""
+    return html.unescape(value.replace("\\/", "/"))
+
+
+def _page_id_from_page(page: str) -> str | None:
+    """Return the Keycloak pageId from a rendered login page, if present."""
+    match = re.search(r'"pageId"\s*:\s*"([^"]+)"', page)
+    return match.group(1) if match else None
+
+
+def _login_action_from_page(page: str) -> str | None:
+    """Return the raw Keycloak loginAction URL from a rendered login page."""
+    match = re.search(r'"loginAction"\s*:\s*"((?:[^"\\]|\\.)+)"', page)
+    if not match:
+        return None
+    return _js_unescape(match.group(1))
+
+
+def _upgrade_polestar_https(url: str) -> str:
+    """Upgrade a plain-HTTP Polestar redirect to HTTPS before following it."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    if parsed.scheme == "http" and (host == "polestar.com" or host.endswith(".polestar.com")):
+        return parsed._replace(scheme="https").geturl()
+    return url
+
+
+def _normalised_redirect_target(url: str) -> tuple[str, str, int | None, str]:
+    """Return scheme, hostname, effective port and path for redirect matching."""
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+    path = (parsed.path or "/").rstrip("/") or "/"
+    return (scheme, (parsed.hostname or "").lower(), port, path)
+
+
+def _matches_redirect_uri(location: str, redirect_uri: str) -> bool:
+    """Return whether ``location`` targets the configured redirect URI."""
+    return _normalised_redirect_target(location) == _normalised_redirect_target(redirect_uri)
+
+
+def _is_polestar_host(host: str | None) -> bool:
+    """Return whether a hostname belongs to Polestar's own domains."""
+    host = (host or "").lower()
+    return host == "polestar.com" or host.endswith(".polestar.com")
+
+
 class PolestarAPI:
     """Handle Polestar OAuth2 PKCE authentication and GraphQL queries."""
 
@@ -264,10 +318,12 @@ class PolestarAPI:
         self,
         scope: str,
         acr_values: str | None = None,
-    ) -> tuple[requests.Session, str, str]:
-        """Start OAuth2 PKCE session: auth request + extract resume URL.
+    ) -> tuple[requests.Session, dict, str]:
+        """Start OAuth2 PKCE session and identify the login form to use.
 
-        Returns (session, resume_url, code_verifier).
+        Returns ``(session, login_context, code_verifier)``.  Polestar ID has
+        redirected logins through a Keycloak realm since November 2026; the
+        legacy PingFederate form is still accepted as a fallback.
         """
         client_id = self._client_id
         redirect_uri = self._redirect_uri
@@ -296,28 +352,80 @@ class PolestarAPI:
         )
         resp.raise_for_status()
 
+        page_url = getattr(resp, "url", "")
+        action = None
+        if isinstance(page_url, str) and urlparse(page_url).hostname == KEYCLOAK_AUTH_HOST:
+            action = self._keycloak_action(resp.text, page_url)
+        if action:
+            _LOGGER.debug("Keycloak login page detected")
+            return session, {"kind": "keycloak", "login_url": action}, code_verifier
+
         match = re.search(r"(/as/[^/]+/resume/as/authorization\.ping)", resp.text)
         if not match:
             raise UpdateFailed("Could not find login form endpoint")
 
         resume_url = OIDC_BASE_URL + match.group(1)
-        return session, resume_url, code_verifier
+        return session, {"kind": "pingfederate", "login_url": resume_url}, code_verifier
+
+    @staticmethod
+    def _keycloak_action(page: str, page_url: object) -> str | None:
+        """Return a validated Keycloak form action from a login page, if any."""
+        action = _login_action_from_page(page)
+        if not action:
+            return None
+        base = page_url if isinstance(page_url, str) else ""
+        resolved = urljoin(base, action) if base else action
+        parsed = urlparse(resolved)
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != KEYCLOAK_AUTH_HOST
+            or parsed.port not in (None, 443)
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise UpdateFailed("Unexpected login form host")
+        return resolved
 
     def _submit_credentials(
         self,
         session: requests.Session,
-        resume_url: str,
+        login_context: dict,
         email: str,
         password: str,
     ) -> requests.Response:
         """POST credentials to the login form. Returns the response."""
+        if login_context.get("kind") == "keycloak":
+            return session.post(
+                login_context["login_url"],
+                data={
+                    "username": email,
+                    "password": password,
+                    "credentialId": "",
+                },
+                allow_redirects=False,
+                timeout=HTTP_TIMEOUT,
+            )
         return session.post(
-            resume_url,
+            login_context["login_url"],
             data={
                 "pf.username": email,
                 "pf.pass": password,
                 "client_id": self._client_id,
             },
+            allow_redirects=False,
+            timeout=HTTP_TIMEOUT,
+        )
+
+    @staticmethod
+    def _submit_keycloak_otp(
+        session: requests.Session,
+        otp_action: str,
+        otp_code: str,
+    ) -> requests.Response:
+        """Submit an emailed one-time code to the Keycloak OTP form."""
+        return session.post(
+            otp_action,
+            data={"otp": otp_code},
             allow_redirects=False,
             timeout=HTTP_TIMEOUT,
         )
@@ -378,54 +486,78 @@ class PolestarAPI:
             )
         return resp
 
-    @staticmethod
     def _extract_auth_code(
+        self,
         session: requests.Session,
         resp: requests.Response,
         resume_url: str,
+        auth_kind: str = "pingfederate",
     ) -> str:
-        """Extract auth code from redirect, handling consent if needed."""
-        redirect_url = resp.headers.get("Location", "")
-        parsed = urlparse(redirect_url)
-        params = parse_qs(parsed.query)
+        """Extract the authorization code from the login redirect chain.
 
-        # Check for error in redirect (e.g. failed OTP returns
-        # polestar-explore://...?error=access_denied)
-        if "error" in params:
-            _LOGGER.debug(
-                "Auth redirect contains error: has_description=%s", "error_description" in params
-            )
-            raise UpdateFailed("Authentication failed")
+        Follows multi-hop redirects (including Keycloak's plain-HTTP hop) and
+        retains the legacy PingFederate consent step.  Keycloak responses can
+        carry an intermediate ``code`` at the broker callback, so those flows
+        only accept a code delivered to the exact configured redirect URI.
+        """
+        location = resp.headers.get("Location", "")
+        consent_attempted = False
 
-        # Handle consent/confirmation
-        if "code" not in params and "uid" in params:
-            uid = params["uid"][0]
-            resp = session.post(
-                resume_url,
-                data={"pf.submit": "true", "subject": uid},
-                allow_redirects=False,
-                timeout=HTTP_TIMEOUT,
-            )
-            if resp.status_code not in (302, 303):
-                raise UpdateFailed("Consent confirmation failed")
-
-            redirect_url = resp.headers.get("Location", "")
-            parsed = urlparse(redirect_url)
+        for _ in range(_MAX_AUTH_REDIRECTS):
+            if not location:
+                break
+            parsed = urlparse(location)
             params = parse_qs(parsed.query)
 
-        # Only follow redirect if it is an HTTP(S) URL
-        if "code" not in params and parsed.scheme in ("http", "https"):
-            resp = session.get(redirect_url, allow_redirects=False, timeout=HTTP_TIMEOUT)
-            if resp.status_code in (302, 303):
-                redirect_url = resp.headers.get("Location", "")
-                parsed = urlparse(redirect_url)
-                params = parse_qs(parsed.query)
+            # Check for error in redirect (e.g. failed OTP returns
+            # polestar-explore://...?error=access_denied)
+            if "error" in params:
+                _LOGGER.debug(
+                    "Auth redirect contains error: has_description=%s",
+                    "error_description" in params,
+                )
+                raise UpdateFailed("Authentication failed")
 
-        if "code" not in params:
-            _LOGGER.debug("No auth code in redirect")
-            raise UpdateFailed("No authorization code received")
+            if "code" in params and (
+                auth_kind != "keycloak" or _matches_redirect_uri(location, self._redirect_uri)
+            ):
+                return params["code"][0]
 
-        return params["code"][0]
+            # Handle legacy PingFederate consent/confirmation
+            if auth_kind != "keycloak" and "uid" in params and not consent_attempted:
+                consent_attempted = True
+                uid = params["uid"][0]
+                resp = session.post(
+                    resume_url,
+                    data={"pf.submit": "true", "subject": uid},
+                    allow_redirects=False,
+                    timeout=HTTP_TIMEOUT,
+                )
+                if resp.status_code not in (302, 303):
+                    raise UpdateFailed("Consent confirmation failed")
+                location = resp.headers.get("Location", "")
+                continue
+
+            # Only follow redirect if it is an HTTP(S) URL on a trusted host
+            if parsed.scheme in ("http", "https"):
+                target = _upgrade_polestar_https(location)
+                target_parts = urlparse(target)
+                if target_parts.scheme != "https" or not (
+                    _is_polestar_host(target_parts.hostname)
+                    or _matches_redirect_uri(target, self._redirect_uri)
+                ):
+                    break
+                resp = session.get(
+                    target,
+                    allow_redirects=False,
+                    timeout=HTTP_TIMEOUT,
+                )
+                location = resp.headers.get("Location", "")
+                continue
+            break
+
+        _LOGGER.debug("No auth code in redirect")
+        raise UpdateFailed("No authorization code received")
 
     def _exchange_code_for_tokens(
         self,
@@ -501,30 +633,50 @@ class PolestarAPI:
         acr_values: str | None = None,
     ) -> dict:
         """Perform full OAuth2 Authorization Code + PKCE login."""
-        session, resume_url, code_verifier = self._start_auth_session(scope, acr_values)
-        resp = self._submit_credentials(session, resume_url, email, password)
+        session, login_context, code_verifier = self._start_auth_session(scope, acr_values)
+        resume_url = login_context["login_url"]
+        resp = self._submit_credentials(session, login_context, email, password)
 
         if resp.status_code not in (302, 303):
-            if "ERR001" in resp.text or "authMessage" in resp.text:
-                raise ConfigEntryAuthFailed("Invalid email or password")
+            if login_context["kind"] == "keycloak":
+                if "invalid username or password" in resp.text.lower():
+                    raise ConfigEntryAuthFailed("Invalid email or password")
 
-            # 2SV: server returned OTP challenge page (200 with form)
-            otp_result = self._detect_otp_challenge(resp, resume_url)
-            if otp_result:
-                otp_resume, csrf_token = otp_result
-                otp_code = self._get_otp_code()
-                if not otp_code:
-                    raise UpdateFailed("2FA code required but not provided")
+                otp_action = None
+                if _page_id_from_page(resp.text) == _KEYCLOAK_OTP_PAGE_ID:
+                    otp_action = self._keycloak_action(resp.text, getattr(resp, "url", ""))
+                if otp_action:
+                    otp_code = self._get_otp_code()
+                    if not otp_code:
+                        raise UpdateFailed("2FA code required but not provided")
 
-                _LOGGER.debug("Submitting OTP")
-                resp = self._submit_otp(session, otp_resume, otp_code, csrf_token)
-
-                if resp.status_code not in (302, 303):
-                    raise UpdateFailed(f"2FA verification failed ({resp.status_code})")
+                    _LOGGER.debug("Submitting OTP")
+                    resp = self._submit_keycloak_otp(session, otp_action, otp_code)
+                    if resp.status_code not in (302, 303):
+                        raise UpdateFailed(f"2FA verification failed ({resp.status_code})")
+                else:
+                    raise UpdateFailed(f"Unexpected login response ({resp.status_code})")
             else:
-                raise UpdateFailed(f"Unexpected login response ({resp.status_code})")
+                if "ERR001" in resp.text or "authMessage" in resp.text:
+                    raise ConfigEntryAuthFailed("Invalid email or password")
 
-        auth_code = self._extract_auth_code(session, resp, resume_url)
+                # 2SV: server returned OTP challenge page (200 with form)
+                otp_result = self._detect_otp_challenge(resp, resume_url)
+                if otp_result:
+                    otp_resume, csrf_token = otp_result
+                    otp_code = self._get_otp_code()
+                    if not otp_code:
+                        raise UpdateFailed("2FA code required but not provided")
+
+                    _LOGGER.debug("Submitting OTP")
+                    resp = self._submit_otp(session, otp_resume, otp_code, csrf_token)
+
+                    if resp.status_code not in (302, 303):
+                        raise UpdateFailed(f"2FA verification failed ({resp.status_code})")
+                else:
+                    raise UpdateFailed(f"Unexpected login response ({resp.status_code})")
+
+        auth_code = self._extract_auth_code(session, resp, resume_url, login_context["kind"])
         return self._exchange_code_for_tokens(session, auth_code, code_verifier)
 
     def login_start_2fa(
@@ -541,10 +693,33 @@ class PolestarAPI:
         If no 2FA is required, completes the flow and returns tokens
         (with ``"access_token"`` present).
         """
-        session, resume_url, code_verifier = self._start_auth_session(scope, acr_values)
-        resp = self._submit_credentials(session, resume_url, email, password)
+        session, login_context, code_verifier = self._start_auth_session(scope, acr_values)
+        resume_url = login_context["login_url"]
+        resp = self._submit_credentials(session, login_context, email, password)
 
         if resp.status_code not in (302, 303):
+            if login_context["kind"] == "keycloak":
+                if "invalid username or password" in resp.text.lower():
+                    raise ConfigEntryAuthFailed("Invalid email or password")
+
+                if _page_id_from_page(resp.text) == _KEYCLOAK_OTP_PAGE_ID:
+                    otp_action = self._keycloak_action(resp.text, getattr(resp, "url", ""))
+                    if otp_action:
+                        # 2FA triggered — return session state for the caller to
+                        # collect the OTP code and call login_complete_2fa().
+                        return {
+                            "needs_otp": True,
+                            "_session_state": {
+                                "auth_kind": "keycloak",
+                                "session": session,
+                                "otp_resume": otp_action,
+                                "resume_url": resume_url,
+                                "code_verifier": code_verifier,
+                            },
+                        }
+
+                raise UpdateFailed(f"Unexpected login response ({resp.status_code})")
+
             if "ERR001" in resp.text or "authMessage" in resp.text:
                 raise ConfigEntryAuthFailed("Invalid email or password")
 
@@ -567,7 +742,7 @@ class PolestarAPI:
             raise UpdateFailed(f"Unexpected login response ({resp.status_code})")
 
         # No 2FA — complete the flow directly
-        auth_code = self._extract_auth_code(session, resp, resume_url)
+        auth_code = self._extract_auth_code(session, resp, resume_url, login_context["kind"])
         return self._exchange_code_for_tokens(session, auth_code, code_verifier)
 
     def login_complete_2fa(self, session_state: dict, otp_code: str) -> dict:
@@ -583,6 +758,23 @@ class PolestarAPI:
         code_verifier: str = session_state["code_verifier"]
 
         _LOGGER.debug("Submitting OTP")
+        if session_state.get("auth_kind") == "keycloak":
+            resp = self._submit_keycloak_otp(session, otp_resume, otp_code)
+            if resp.status_code in (302, 303):
+                auth_code = self._extract_auth_code(session, resp, resume_url, "keycloak")
+                return self._exchange_code_for_tokens(session, auth_code, code_verifier)
+
+            if (
+                resp.status_code == 200
+                and _page_id_from_page(resp.text) == _KEYCLOAK_OTP_PAGE_ID
+                and "invalid code" in resp.text.lower()
+            ):
+                new_action = self._keycloak_action(resp.text, otp_resume)
+                if new_action:
+                    session_state["otp_resume"] = new_action
+                    raise InvalidOTPError("Invalid verification code")
+            raise UpdateFailed(f"2FA verification failed ({resp.status_code})")
+
         resp = self._submit_otp(session, otp_resume, otp_code, csrf_token)
 
         if resp.status_code not in (302, 303):
